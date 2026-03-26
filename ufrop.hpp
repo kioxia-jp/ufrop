@@ -35,6 +35,7 @@
 #include <bitset>
 #include <ranges>
 #include <string_view>
+#include <optional>
 
 #include <string>
 #include <cassert>
@@ -95,6 +96,18 @@ split_by(const std::string& str, char del) {
                 }
         }
         return ret;
+}
+
+static inline std::pair<std::string, std::optional<std::string>>
+split_tail_by(const std::string& str, char del) {
+        size_t last = str.find_last_of(del);
+        if (last == std::string::npos) {
+                return std::make_pair(str, std::nullopt);
+        }
+
+        const auto& sub = str.substr(0, last);
+        const auto& sub_last = str.substr(last + 1, str.size() - last);
+        return std::make_pair(sub, sub_last);
 }
 
 class PlacementId {
@@ -704,25 +717,28 @@ private:
                 GENERAL = 12,
                 LDB = 13,
                 BLOB= 14,
+                RC = 15,
         };
 
         struct FileName {
                 uint64_t name_;
                 SuffixType suffix_;
-                //FileName() : name_(0), suffix_(SuffixType::NONE) {}
+                std::optional<uint16_t> version_;
+                FileName(uint64_t name, SuffixType suffix, std::optional<uint16_t> version) : name_(name), suffix_(suffix), version_(version) {}
                 FileName(uint64_t name, SuffixType suffix) : name_(name), suffix_(suffix) {}
-                FileName(const FileName& rhs) : name_(rhs.name_), suffix_(rhs.suffix_) {}
-                FileName(FileName&& rhs) : name_(rhs.name_), suffix_(rhs.suffix_) {}
+                FileName(const FileName& rhs) : name_(rhs.name_), suffix_(rhs.suffix_), version_(rhs.version_) {}
+                FileName(FileName&& rhs) : name_(rhs.name_), suffix_(rhs.suffix_), version_(rhs.version_) {}
                 FileName& operator = (const FileName& rhs) {
                         name_ = rhs.name_;
                         suffix_ = rhs.suffix_;
+                        version_ = rhs.version_;
                         return *this;
                 }
                 bool operator == (const FileName& rhs) const {
-                        return name_ == rhs.name_ and suffix_ == rhs.suffix_;
+                        return name_ == rhs.name_ and suffix_ == rhs.suffix_ and version_ == rhs.version_;
                 }
                 bool operator != (const FileName& rhs) const {
-                        return name_ != rhs.name_ or suffix_ != rhs.suffix_;
+                        return name_ != rhs.name_ or suffix_ != rhs.suffix_ or version_ != rhs.version_;
                 }
         };
     
@@ -822,7 +838,7 @@ public:
                         for (size_t i = 0; i < f.indirect_blocks_num_; i++) {
                                 uint64_t inb = fs.begin_file_offset_ + fs.block_length_ * f.indirect_blocks_[i];
                                 blocks_.push_back(inb);
-                                std::cout << "indirect block " << f.indirect_blocks_[i] << " byte " << inb << std::endl;
+                                //std::cout << "indirect block " << f.indirect_blocks_[i] << " byte " << inb << std::endl;
                                 assert(!fs.free_blocks.contains(f.indirect_blocks_[i]));
                         }
                         assert((length_ / fs.block_length_) + 1 <= blocks_.size());
@@ -844,7 +860,7 @@ public:
 
                 }
                 void CHECK() const {
-                        assert(!closed_);
+                        // assert(!closed_);
                         // 12 10 / blocks_
                         // if (cur_ > length_) {
                         //         std::cout << "CHECK cur_ < length_ " << cur_ << " < " << length_ << std::endl;
@@ -915,6 +931,8 @@ private:
                         return "";
                 case SuffixType::BLOB:
                         return "blob";
+                case SuffixType::RC:
+                        return "rc";
                 }
                 __builtin_unreachable();
         }
@@ -962,40 +980,51 @@ private:
                 else if (str == "blob") {
                         return SuffixType::BLOB;
                 }
+                else if (str == "rc") {
+                        return SuffixType::RC;
+                }
                 throw FileNotFound("suffix:" + str);
         }
 
         inline std::string filename2str(const FileName& f) const {
                 auto n = f.name_;
+                std::array<char, 16> version;
+                if (f.version_.has_value()) {
+                        snprintf(version.data(), version.size(), "_%08d", f.version_.value());
+                }
+                else {
+                        snprintf(version.data(), version.size(), "%s", "");
+                }
+                         
                 std::array<char, 256> filename;
                 switch (f.suffix_) {
                 case SuffixType::MANIFEST:
-                        snprintf(filename.data(), filename.size(), "MANIFEST-%06" PRIu64, n);
+                        snprintf(filename.data(), filename.size(), "MANIFEST-%06" PRIu64 "%s", n, version.data());
                         break;
                 case SuffixType::OPTION:
-                        snprintf(filename.data(), filename.size(), "OPTIONS-%06" PRIu64, n);
+                        snprintf(filename.data(), filename.size(), "OPTIONS-%06" PRIu64 "%s", n, version.data());
                         break;
                 case SuffixType::OPTION_DBTMP:
-                        snprintf(filename.data(), filename.size(), "OPTIONS-%06" PRIu64 ".dbtmp", n);
+                        snprintf(filename.data(), filename.size(), "OPTIONS-%06" PRIu64 ".dbtmp%s", n, version.data());
                         break;
                 case SuffixType::CURRENT:
                         assert(n == 0);
-                        snprintf(filename.data(), filename.size(), "CURRENT");
+                        snprintf(filename.data(), filename.size(), "CURRENT%s", version.data());
                         break;
                 case SuffixType::IDENTITY:
                         assert(n == 0);
-                        snprintf(filename.data(), filename.size(), "IDENTITY");
+                        snprintf(filename.data(), filename.size(), "IDENTITY%s", version.data());
                         break;
                 case SuffixType::LOG:
                         assert(n == 0);
-                        snprintf(filename.data(), filename.size(), "LOG");
+                        snprintf(filename.data(), filename.size(), "LOG%s", version.data());
                         break;
                 case SuffixType::LOG_OLD:
-                        snprintf(filename.data(), filename.size(), "LOG.old.%" PRIu64 , n);
+                        snprintf(filename.data(), filename.size(), "LOG.old.%" PRIu64 "%s", n, version.data());
                         break;
                 case SuffixType::LOCK:
                         assert(n == 0);
-                        snprintf(filename.data(), filename.size(), "LOCK");
+                        snprintf(filename.data(), filename.size(), "LOCK%s", version.data());
                         break;
                 case SuffixType::DBTMP:
                         [[fallthrough]];
@@ -1006,9 +1035,11 @@ private:
                 case SuffixType::LDB:
                         [[fallthrough]];
                 case SuffixType::BLOB:
+                        [[fallthrough]];
+                case SuffixType::RC:
                         {
                                 const std::string suf = suffix2str(f.suffix_);
-                                snprintf(filename.data(), filename.size(), "%06" PRIu64 ".%s", n, suf.c_str());
+                                snprintf(filename.data(), filename.size(), "%06" PRIu64 ".%s%s", n, suf.c_str(), version.data());
                         }
                         break;
                 case SuffixType::NONE:
@@ -1041,22 +1072,27 @@ private:
                 return ret;
         }
 
-        inline DirType str2dir(const std::string& str) const {
+        inline DirType str2dir(const std::string& str, bool update) const {
                 ASSERT_LOCK_IS_HELD(mtx_);
                 for (uint32_t ret = 0; ret < dirs_map_.size(); ret++) {
                         if (dirs_map_[ret] == str) {
                                 return ret;
                         }
                 }
+
+                if (not update) {
+                        throw FileNotFound(str);
+                }
+                
                 dirs_map_.push_back(str);
                 return dirs_map_.size() - 1;
         }
 
-        inline std::vector<DirType> str2dirs(const std::string& path) const {
+        inline std::vector<DirType> str2dirs(const std::string& path, bool update) const {
                 auto dirs = split_by(path, '/');
                 std::vector<DirType> ret;
                 for (const auto& d: dirs) {
-                        ret.push_back(str2dir(d));
+                        ret.push_back(str2dir(d, update));
                 }
                 return ret;
         }
@@ -1071,6 +1107,7 @@ private:
         struct __attribute__((packed)) File {
                 uint64_t filename_: 64; // max 64bit
                 uint64_t suffix_ : 16;
+                uint64_t version_ : 16;
                 uint64_t life_ : 8;
                 uint64_t length_ :32; // max 4GB; 32bit
                 uint64_t dir_len_: 3; // max 15 directory
@@ -1078,9 +1115,9 @@ private:
                 uint64_t indirect_blocks_num_ : 4;
                 uint32_t indirect_blocks_[INDIRECT_BLOCKS_MAX_NUM];
                 
-                File() : filename_(0), suffix_(0), life_(0), length_(0), dir_len_(0), dir_(0), indirect_blocks_num_(0) {}
-                File(const std::vector<DirType>& d, uint64_t filename, SuffixType t, uint32_t length)
-                        : filename_(filename), suffix_(static_cast<uint32_t>(t)), life_(static_cast<uint32_t>(FileLifeCycle::CLOSE)),
+                File() : filename_(0), suffix_(0), version_(0x1UL<<15), life_(0), length_(0), dir_len_(0), dir_(0), indirect_blocks_num_(0) {}
+                File(const std::vector<DirType>& d, uint64_t filename, SuffixType t, uint32_t version, uint32_t length)
+                        : filename_(filename), suffix_(static_cast<uint32_t>(t)), version_(version), life_(static_cast<uint32_t>(FileLifeCycle::CLOSE)),
                           length_(length) {
                         assert(d.size() <= 8);
 
@@ -1097,14 +1134,14 @@ private:
                         // check
                         [[maybe_unused]] const auto p = getPath();
                         assert(d == p.dirname_);
-                        assert(FileName(filename, t) == p.filename_);
+                        assert(FileName(filename, t, version) == p.filename_);
                 }
                 File(const Path& p) : life_(static_cast<uint32_t>(FileLifeCycle::CLOSE)), length_(0) {
                         const auto& d_ = p.dirname_;
                         const auto& f_ = p.filename_;
                         filename_ = f_.name_;
                         suffix_ = static_cast<uint32_t>(f_.suffix_);
-
+                        version_ = static_cast<uint16_t>(f_.version_.value_or(0x1U << 15));
                         assert(d_.size() <= 8);
 
                         dir_len_ = static_cast<uint32_t>(d_.size());
@@ -1128,6 +1165,7 @@ private:
                         }
                         filename_ = rhs.filename_;
                         suffix_ = rhs.suffix_;
+                        version_ = rhs.version_;
                         life_ = rhs.life_;
                         length_ = rhs.length_;
                         dir_len_ = rhs.dir_len_;
@@ -1135,8 +1173,10 @@ private:
                         return *this;
                 }
                 bool operator == (const File& rhs) const {
-                        return ((filename_ == rhs.filename_) and (length_ == rhs.length_) and
-                                (suffix_ == rhs.suffix_) and (life_ == rhs.life_)
+                        return ((filename_ == rhs.filename_) and (length_ == rhs.length_)
+                                and (suffix_ == rhs.suffix_)
+                                and (version_ == rhs.version_)
+                                and (life_ == rhs.life_)
                                 and (dir_len_ == rhs.dir_len_)
                                 and (dir_ == rhs.dir_)
                                 and (indirect_blocks_num_ == rhs.indirect_blocks_num_));
@@ -1150,7 +1190,7 @@ private:
                         }
                         assert(dirs.size() == dir_len_);
 	    
-                        return { dirs , FileName(static_cast<uint64_t>(filename_), static_cast<SuffixType>(suffix_)) };
+                        return { dirs , FileName(static_cast<uint64_t>(filename_), static_cast<SuffixType>(suffix_), static_cast<uint32_t>(version_)) };
 
                 }
 
@@ -1190,7 +1230,7 @@ private:
                         assert(life_ != static_cast<uint8_t>(FileLifeCycle::UNUSED));
                 }
         };
-        static_assert(sizeof(File) == 64, "File size");
+        static_assert(sizeof(File) == 66, "File size");
 
         static constexpr uint32_t METADATA_SIZE = 32*1024*1024; // 32MB
         static constexpr uint32_t DIRS_COUNT = 256;
@@ -1397,6 +1437,8 @@ private:
         void update(const FdpFsFd& fd) {
                 ASSERT_LOCK_IS_HELD(mtx_);
 
+                //std::cout << "FDPupdate " << path2str(fd.file_) << " size " << fd.length_ << std::endl;
+                
                 File* f = get_file(fd);
                 assert(f != nullptr);
 
@@ -1477,41 +1519,58 @@ private:
                 }
         }
 
-        FileName filename_parse(const std::string& fname) const {
+        FileName filename_parse(const std::string& fname_v) const {
+                std::string fname = fname_v;
+                std::optional<uint16_t> version;
+                auto fname_split = split_tail_by(fname_v, '_');
+                if (fname_split.second.has_value()) {
+                        auto v = fname_split.second.value();
+                        bool all_digit = std::all_of(v.begin(), v.end(), [](auto c) { return isdigit(c); });
+                        if (all_digit and v.size() == 8 /* version is 8 digits */) {
+                                // std::cout << "stoi: " << v << std::endl;
+                                uint32_t v_n = std::stoi(v);
+                                assert(v_n <= (0x1UL<<15));
+                                version = std::make_optional(v_n);
+                                fname = fname_split.first;
+                        }
+                }
+
+                //std::cout << __FUNCTION__ << " fname_v " << fname_v << " fname " << fname << std::endl;
+                
                 const std::regex regex_fname_num("[0-9]+\\.[a-zA-Z0-9]+");
                 if (fname.empty()) {
-                        return FileName(0, SuffixType::NONE);
+                        return FileName(0, SuffixType::NONE, version);
                 }
                 else if (fname == "LOCK") { // lock
-                        return FileName(0, SuffixType::LOCK);
+                        return FileName(0, SuffixType::LOCK, version);
                 }
                 else if (fname.at(0) == 'M') { // "MANIFEST-0000"
                         errno = 0;
                         uint64_t name = strtoull(fname.c_str() + strlen("MANIFEST-"), nullptr, 10);
                         assert(errno == 0);
-                        return FileName(name, SuffixType::MANIFEST);
+                        return FileName(name, SuffixType::MANIFEST, version);
                 }
                 else if (fname.at(0) == 'O') { // "OPTIONS-0000"
                         errno = 0;
                         uint64_t name = strtoull(fname.c_str() + strlen("OPTIONS-"), nullptr, 10);
                         assert(errno == 0);
                         bool tmp = fname.back() == 'p'; // OPTIONS-00001.dbtmp
-                        return FileName(name, tmp ? SuffixType::OPTION_DBTMP : SuffixType::OPTION);
+                        return FileName(name, tmp ? SuffixType::OPTION_DBTMP : SuffixType::OPTION, version);
                 }
                 else if (fname.at(0) == 'C') { // CURRENT
-                        return FileName(0, SuffixType::CURRENT);
+                        return FileName(0, SuffixType::CURRENT, version);
                 }
                 else if (fname.at(0) == 'I') { // IDENTITY
-                        return FileName(0, SuffixType::IDENTITY);
+                        return FileName(0, SuffixType::IDENTITY, version);
                 }
                 else if (fname == "LOG") {
-                        return FileName(0, SuffixType::LOG);
+                        return FileName(0, SuffixType::LOG, version);
                 }
                 else if (fname.substr(0, 8) == "LOG.old.") {
                         errno = 0;
                         uint64_t num = strtoull(fname.c_str() + strlen("LOG.old."), nullptr, 10);
                         assert(errno == 0);
-                        return FileName(num, SuffixType::LOG_OLD);
+                        return FileName(num, SuffixType::LOG_OLD, version);
                 } else if (std::regex_match(fname,
                                             regex_fname_num)) {  // 0000000.XXX
                         errno = 0;
@@ -1519,10 +1578,10 @@ private:
                         assert(errno == 0);
                         auto suf = split_by(fname, '.');
                         assert (suf.size() == 2);
-                        return FileName(name, suffix2type(suf[1]));
+                        return FileName(name, suffix2type(suf[1]), version);
                 } else {
-                        uint64_t n = str2dir(fname);
-                        return FileName(n, SuffixType::GENERAL);
+                        uint64_t n = str2dir(fname, true);
+                        return FileName(n, SuffixType::GENERAL, version);
                 }
         }
 
@@ -1545,7 +1604,7 @@ private:
                         if (d.empty()) {
                                 continue;
                         }
-                        dirs.push_back(str2dir(d));
+                        dirs.push_back(str2dir(d, true));
                 }
 
                 return Path(dirs, fname);
@@ -1622,7 +1681,7 @@ private:
                         const auto& d = p.dirname_;
                         const auto& f = p.filename_;
                         return static_cast<std::size_t>(d.size()) + 
-                                static_cast<std::size_t>(f.name_) + static_cast<std::size_t>(f.suffix_);
+                                static_cast<std::size_t>(f.name_) + static_cast<std::size_t>(f.suffix_) + static_cast<std::size_t>(f.version_.value_or(0));
                 }
         };
 
@@ -1762,9 +1821,8 @@ public:
 
         std::vector<std::string> Readdir(const std::string& dir) const {
                 try {
-                        // const auto& p = fileno(dir);
                         std::lock_guard<decltype(mtx_)> lock(mtx_);
-                        const auto& dirs = str2dirs(dir);
+                        const auto& dirs = str2dirs(dir, false);
                         const auto& ret = ReaddirSub(dirs);
                         return std::vector<std::string>(ret.begin(), ret.end());
                 } catch (FileNotFound& e) {
@@ -1890,7 +1948,7 @@ public:
                 for (uint32_t blk = 0; blk < meta->num_files; blk++) {
                         Remove(&meta->files.at(blk));
                         free_blocks.insert(blk, false);
-                        DiscardSegment(device_, begin_file_offset_ + block_length_*blk, block_length_);
+                        // DiscardSegment(device_, begin_file_offset_ + block_length_*blk, block_length_);
                 }
 
                 meta_in_mem.clear();
@@ -1996,6 +2054,7 @@ public:
                 }
 
                 fd.length_ = size;
+                fd.cur_ = round_down<uint64_t>(size, 4096);
 
                 std::lock_guard<decltype(mtx_)> lock(mtx_); // for free_blocks
 
@@ -2044,6 +2103,7 @@ public:
                         fd.blocks_.push_back(b);
                 }
                 // std::cout << path2str(fd.file_) << " blocks "  << fd.blocks_.size() << std::endl;
+                // std::cout << "FDP " << __FUNCTION__ << " " << path2str(fd.file_) << " buf size " << buf.size() << " actual " << actual << " len " <<fd.length_<< " cur " << fd.cur_ << std::endl;
                 
                 assert((fd.length_ / block_length_) + 1 <= fd.blocks_.size());                
                 CHECK_FD(fd);
@@ -2079,6 +2139,7 @@ public:
                         fd.cur_ += round_down<uint64_t>(actual, 4096);
                         auto rem = actual - round_down<uint64_t>(actual, 4096);
                         fd.length_ = fd.cur_ + rem;
+                        // std::cout << "Append split case " << path2str(fd.file_) << " rem " << rem << std::endl;
                 }
                 else {
                         size_t block_idx = fd.cur_ / block_length_;
@@ -2091,7 +2152,9 @@ public:
                         // advance write head by 4KB step
                         fd.cur_ += round_down<uint64_t>(actual, 4096);
                         fd.length_ = fd.cur_  + rem;
-
+                        // std::cout << "Append same case " << path2str(fd.file_) << " len " << fd.length_ << " cur "<< fd.cur_
+                        //           << " + " << round_down<uint64_t>(actual, 4096)
+                        //           << " rem " << rem << std::endl;
                         CHECK_FD(fd);
                 }
 
@@ -2238,7 +2301,7 @@ public:
                         size_t block_idx = off / block_length_;
                         if (block_idx >= fd.blocks_.size()) {
                                 // /db/000009.sst filesize 50847635 read off 50384896 block_length_ 33554432 block_idx 1 bocks.size 1
-                                std::cout << path2str(fd.file_) << " filesize " << fd.length_ <<  " read off "  << off << " block_length_ " << block_length_ << " block_idx " << block_idx << " bocks.size " << fd.blocks_.size() << std::endl;
+                                // std::cout << path2str(fd.file_) << " filesize " << fd.length_ <<  " read off "  << off << " block_length_ " << block_length_ << " block_idx " << block_idx << " bocks.size " << fd.blocks_.size() << std::endl;
                         }
                         assert((fd.length_ / block_length_) + 1 <= fd.blocks_.size());                                        
                         assert(block_idx < fd.blocks_.size());
@@ -2379,6 +2442,7 @@ public:
         }
     
         void RenameFileFile(const std::string& src, const std::string& dst) {
+                std::cout << __FUNCTION__ << " " << src << " " << dst << std::endl;
                 if (src == dst) { return; }
                 std::lock_guard<decltype(mtx_)> lock(mtx_);
 
@@ -2416,7 +2480,7 @@ public:
                 File* f = get_file(dst_fno);
                 assert(f != nullptr);
 	       
-                *f = File(dst_dir, dst_filename.name_, dst_filename.suffix_, f->length_);
+                *f = File(dst_dir, dst_filename.name_, dst_filename.suffix_, dst_filename.version_.value_or(0x1U<<15), f->length_);
                 assert(f->is_closed());
                 assert(f->getPath() == dst_fno);
 	

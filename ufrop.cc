@@ -75,34 +75,64 @@ namespace ROCKSDB_NAMESPACE {
                 uint64_t synced_buf_offset_;
                 //uint64_t file_size_;
         public:
-                FdpWritableFile(FdpFs<T>& fs, typename FdpFs<T>::FdpFsFd&& fd, const std::string& fname) : fs_(fs), fd_(std::move(fd)), fname_(fname), buf_offset_(0), synced_buf_offset_(0) {
-                        // std::cout << __FUNCTION__ << " " << fname << std::endl;                        
+                FdpWritableFile(FdpFs<T>& fs, typename FdpFs<T>::FdpFsFd&& fd, const std::string& fname, uint64_t reopen) : fs_(fs), fd_(std::move(fd)), fname_(fname), buf_offset_(0), synced_buf_offset_(0) {
+                        //std::cout << __FUNCTION__ << " " << fname << " size " << fs_.FileSize(fd_) << std::endl;                        
                         std::fill(buf.begin(), buf.end(), 0);
+
+                        if (reopen > 0) {
+                                buf_offset_ = reopen % 4096UL;
+                                synced_buf_offset_ = reopen % 4096UL;
+                        }
+                        if (buf_offset_ == 0) {
+                                return;
+                        }
+                        assert(reopen > 0);
+                        assert(buf_offset_ > 0);
+                        assert(synced_buf_offset_ > 0);
+                        
+                        [[maybe_unused]] auto start = round_down<uint64_t>(synced_buf_offset_, 4096);
+                        [[maybe_unused]] auto goal = round_up<uint64_t>(buf_offset_, 4096);
+                        assert(start == 0UL);
+                        assert(goal == 4096UL);
+
+                        alignas(4096) std::array<char, 4096> tmp_buf;
+                        // std::cout << __FUNCTION__ << " " << fname << " Seek to " << round_down<uint64_t>(reopen, 4096UL) << std::endl;
+                        fs_.Seek(fd_, round_down<uint64_t>(reopen, 4096UL), FdpFs<T>::SeekWhence::SET);
+                        auto ret = fs_.Read(fd_, tmp_buf);
+                        // std::cout << __FUNCTION__ << " " << fname << " read " << ret << std::endl;
+                        memcpy(&buf.at(0), &tmp_buf.at(0), ret);
+                        assert(ret == buf_offset_);
+                        //fs_.Seek(fd_, reopen, FdpFs<T>::SeekWhence::SET);
+                        fs_.Seek(fd_, round_down<uint64_t>(reopen, 4096UL), FdpFs<T>::SeekWhence::SET);                        
+
                 }
                 ~FdpWritableFile() {
                         Sync();
+                        //std::cout << __FUNCTION__ << " " << fname_ << " size " << fs_.FileSize(fd_) << std::endl;                        
                         if (!fs_.Closed(fd_)) {
                                 fs_.Close(fd_);
                         }
                         // if (fname_.substr(fname_.size() - 3) == "LOG") {
-                        // std::cout << __FUNCTION__ << " " << fname_ << std::endl;
                         // }
+                        
                 }
                 IOStatus Truncate(uint64_t size, const IOOptions& /*opts*/,
                                   IODebugContext* /*dbg*/) override {
+                        //std::cout << "FdpWritableFile " << __FUNCTION__ << " " << fname_ << " to size " << size << std::endl;
                         // if (fname_.substr(fname_.size() - 3) == "LOG") {
                         //         std::cout << fname_ << " " << fs_.FileSize(fd_) << " trunc " << size << std::endl;
                         // }
 
                         try {
                                 fs_.Truncate(fd_, size);
-                        } catch (typename FdpFs<T>::FileNotFound&) {
+                        } catch (...) {
                                 // pass because trunc after delete
                         }
                         return IOStatus::OK();
                 }
                 IOStatus Close(const IOOptions& opts,
                                IODebugContext* dbg) override {
+                        // std::cout << "Ufrop Close " << fname_ << std::endl;
                         Sync(opts, dbg);
                         fs_.Close(fd_);
                         return IOStatus::OK();
@@ -115,6 +145,9 @@ namespace ROCKSDB_NAMESPACE {
                         // if (fname_.substr(fname_.size() - 3) == "LOG") {
                         //         std::cout << fname_ << " " << fs_.FileSize(fd_) << " append " << data.size() << std::endl;
                         // }
+                        
+                        //std::cout << "FdpFs Append " << fname_ << " data size " << data.size() << " fsize " << fs_.FileSize(fd_) << std::endl;
+
                         if (fs_.FileSize(fd_) + buf_offset_ + data.size() > fs_.MaxFileSize(fd_)) {
                                 std::cout << fname_ << " append nospace size " << fs_.FileSize(fd_) << " buf off " << buf_offset_ << " append buf " << data.size() << " in fs_fdp" << std::endl;
                                 return IOStatus::NoSpace(fname_ + " append");
@@ -194,6 +227,7 @@ namespace ROCKSDB_NAMESPACE {
                 // Sync the data in OS to the device
         private:
                 IOStatus Sync() {
+                        // std::cout << "Ufrop Sync " << fname_ << std::endl;
                         assert(buf_offset_ < buf.size());
                         assert(synced_buf_offset_ <= buf_offset_);
 
@@ -206,12 +240,12 @@ namespace ROCKSDB_NAMESPACE {
                         auto start = round_down<uint64_t>(synced_buf_offset_, 4096);
                         auto goal = round_up<uint64_t>(buf_offset_, 4096);
                         auto sub_array = array_view(buf, start, goal - start);
-
+                        // std::cout << "Ufrop Append " << fname_ << std::endl;
                         fs_.Append(fd_, sub_array, buf_offset_ - start);
                         synced_buf_offset_ = buf_offset_;
 
                         //assert(file_size_ == fs_.FileSize(fd_));
-
+                        // std::cout << "Ufrop fs_.Sync " << fname_ << std::endl;
                         fs_.Sync();
                         return IOStatus::OK();
 
@@ -227,10 +261,10 @@ namespace ROCKSDB_NAMESPACE {
                         return true;
                 }
 
-                bool use_direct_io() const override { return true; }
+                bool use_direct_io() const override { return false; }
                 void SetWriteLifeTimeHint(Env::WriteLifeTimeHint hint) override {
-                        std::cout << "WritableFile " << fname_ << " hint "
-                                  << hint << std::endl;
+                        // std::cout << "WritableFile " << fname_ << " hint "
+                        //           << hint << std::endl;
                         PlacementId pid(hint);
                         fd_.set_placement_id(pid);
                 }
@@ -268,10 +302,12 @@ namespace ROCKSDB_NAMESPACE {
     
                         CHECK_FD(fd_);
 
-
                         uint64_t file_size = fs_.FileSize(fd_);
                         assert(cur_ <= file_size);
 
+                        //auto actual_n = std::min(n, file_size - cur_);
+                        //std::cout << "FdpSeq read n " << n << " actual_n " << actual_n << " file_size " << file_size << " cur_ " << cur_ << std::endl;
+                        
                         uint64_t total_read = 0;
                         for (size_t i = 0; i < std::min(n, file_size - cur_); i++, buf_offset_++) {
                                 if (buf_offset_ == buf.size()) {
@@ -303,13 +339,17 @@ namespace ROCKSDB_NAMESPACE {
                         return ret;
                 }
                 IOStatus Skip(uint64_t n) override {
-                        fs_.Seek(fd_, n, FdpFs<T>::SeekWhence::CUR);
-                        return IOStatus::OK();
+                        // std::cout << "Seq Skip ufrop " << n << std::endl;
+                        std::vector<char> scratch(n);
+                        Slice s;
+                        return Read(n, IOOptions(), &s, scratch.data(), nullptr);
+                        //fs_.Seek(fd_, n, FdpFs<T>::SeekWhence::CUR);
+                        //return IOStatus::OK();
                 }
                 IOStatus InvalidateCache(size_t /*offset*/, size_t /*length*/) override {
                         return IOStatus::OK();
                 }
-                bool use_direct_io() const override { return true; }
+                bool use_direct_io() const override { return false; }
                 size_t GetRequiredBufferAlignment() const override {
                         return 4096;
                 }
@@ -472,7 +512,7 @@ namespace ROCKSDB_NAMESPACE {
 
 
                 size_t GetUniqueId(char* id, size_t max_size) const override {
-                        std::cout << __FUNCTION__ << " " << max_size << std::endl;
+                        //std::cout << __FUNCTION__ << " " << max_size << std::endl;
                         if (max_size < kMaxVarint64Length * 2) {
                                 return 0;
                         }
@@ -539,17 +579,9 @@ namespace ROCKSDB_NAMESPACE {
         template<typename T>
         class FdpFileLock : public FileLock {
         public:
-                std::string filename;
-                typename FdpFs<T>::FdpFsFd fd_;
-                FdpFileLock(const std::string& f, typename FdpFs<T>::FdpFsFd&& fd) : filename(f), fd_(std::move(fd)) {}
-  
-                void Clear() {
-                        filename.clear();
-                }
-
-                ~FdpFileLock() override {
-
-                }
+                const std::string filename;
+                FdpFileLock(const std::string& f) : filename(f) {}
+                ~FdpFileLock() {}
         };
 
   
@@ -574,15 +606,14 @@ namespace ROCKSDB_NAMESPACE {
 
         template<typename T>
         class FdpFileSystem : public FileSystem {
-        
         public:
-                FdpFileSystem(const char* path) : fdpfs_(path) {
+                FdpFileSystem(const char* path) : fdpfs_(path), path_(path) {
                         std::cout << __FUNCTION__ << " initialization with " << path << std::endl;
                         register_sighandler();
                 }
 
                 static const char* kClassName() { return "FdpFileSystem"; }
-                const char* Name() const override { return kClassName(); }
+                const char* Name() const override { return ("FdpFileSystem(" + path_ + ")").c_str(); }
                 const char* NickName() const override { return kDefaultName(); }
 
                 ~FdpFileSystem() override = default;
@@ -599,9 +630,15 @@ namespace ROCKSDB_NAMESPACE {
                                            std::unique_ptr<FSSequentialFile>* result,
                                            IODebugContext* /*dbg*/) override {
                         // std::cout << __FUNCTION__ << " " << fname << std::endl;                        
-                        auto fd = fdpfs_.Open(fname, FdpFs<T>::OperationMode::ReadAppend, FdpFs<T>::CreateMode::CreateIfMissing, PlacementId::DATA_SEQUENTIAL);
-                        result->reset(new FdpSequentialFile<T>(fdpfs_, std::move(fd), fname));
-                        return IOStatus::OK();
+                        try {
+                                auto fd = fdpfs_.Open(fname, FdpFs<T>::OperationMode::ReadOnly, FdpFs<T>::CreateMode::ErrorIfMissing);
+                                result->reset(new FdpSequentialFile<T>(fdpfs_, std::move(fd), fname));
+                                return IOStatus::OK();
+                        } catch (typename FdpFs<T>::TooManyOpenFiles& t) {
+                                return IOStatus::IOError("too many open files " + fname);
+                        } catch (...) {
+                                return IOStatus::NotFound(fname);
+                        }
                 }
 
                 IOStatus NewRandomAccessFile(const std::string& fname,
@@ -620,14 +657,14 @@ namespace ROCKSDB_NAMESPACE {
                                 }
                                 return IOStatus::OK();
                         } catch (typename FdpFs<T>::TooManyOpenFiles& t) {
-                                return IOStatus::IOError(fname);
+                                return IOStatus::IOError("too many open files " + fname);
                         } catch (...) {
                                 return IOStatus::NotFound(fname);
                         }
                 }
-    
+
                 virtual IOStatus OpenWritableFile(const std::string& fname,
-                                                  const FileOptions& options, bool /*reopen*/,
+                                                  const FileOptions& options, bool reopen,
                                                   std::unique_ptr<FSWritableFile>* result,
                                                   IODebugContext* /*dbg*/) {
                         // std::cout << __FUNCTION__ << " " << fname << std::endl;                        
@@ -641,17 +678,34 @@ namespace ROCKSDB_NAMESPACE {
                         if (fname[0] != '/') {
                                 new_fname = '/' + fname;
                         }
-                        uint64_t free_blocks = fdpfs_.FreeBlocks();
-                        std::cout << "Remaining free blocks " << free_blocks << std::endl;
+                        [[maybe_unused]] uint64_t free_blocks = fdpfs_.FreeBlocks();
+                        std::cout << "FdpFs(" << path_ << "): Remaining free blocks " << free_blocks << std::endl;
                         try {
-                                auto fd = fdpfs_.Open(new_fname, FdpFs<T>::OperationMode::WriteOnly, FdpFs<T>::CreateMode::CreateIfMissing, PlacementId::DATA_WRITABLE);
-                                result->reset(new FdpWritableFile<T>(fdpfs_, std::move(fd), fname));
+                                
+                                if (reopen) {
+                                        //return IOStatus::IOError();
+                                        auto fd = fdpfs_.Open(new_fname, FdpFs<T>::OperationMode::ReadAppend, FdpFs<T>::CreateMode::CreateIfMissing, PlacementId::DATA_WRITABLE);                                        
+                                        auto fsize = fdpfs_.FileSize(fd);                                        
+                                        // std::cout << __FUNCTION__ << " ufrop " << new_fname << " reopen to " << fsize << std::endl;
+                                        //fdpfs_.Seek(fd, fsize, FdpFs<T>::SeekWhence::SET);
+                                        result->reset(new FdpWritableFile<T>(fdpfs_, std::move(fd), new_fname, fsize));
+                                }
+                                else {
+                                        try {
+                                                fdpfs_.Remove(new_fname);
+                                        }
+                                        catch (...) {}
+                                        auto fd = fdpfs_.Open(new_fname, FdpFs<T>::OperationMode::WriteOnly, FdpFs<T>::CreateMode::CreateIfMissing, PlacementId::DATA_WRITABLE);                                        
+                                        result->reset(new FdpWritableFile<T>(fdpfs_, std::move(fd), new_fname, 0 /* not reopen */ ));
+                                }
+                                //std::cout << __FUNCTION__ << " " << new_fname << " size " << fsize << std::endl;
                                 return IOStatus::OK();
                         }
                         catch (typename FdpFs<T>::TooManyOpenFiles&) {
-                                return IOStatus::IOError("too many open files " + fname);
+                                return IOStatus::IOError("too many open files " + new_fname);
                         }
-                        catch (...) {
+                        catch (std::exception& e) {
+                                std::cout << __FUNCTION__ << " " << e.what() << std::endl;
                                 return IOStatus::NoSpace();
                         }
                 }
@@ -702,15 +756,20 @@ namespace ROCKSDB_NAMESPACE {
                 }
 
                 IOStatus FileExists(const std::string& fname,
-                                    const IOOptions& /*opts*/,
-                                    IODebugContext* /*dbg*/) override {
-                        //std::cout << __FUNCTION__ << " " << fname << std::endl;                        
+                                    const IOOptions& opts,
+                                    IODebugContext* dbg) override {
+                        // std::cout << __FUNCTION__ << " " << fname << std::endl;
                         if (fdpfs_.Exists(fname)) {
                                 return IOStatus::OK();
                         }
-                        else {
-                                return IOStatus::NotFound();
+
+                        std::vector<std::string> ret;
+                        GetChildren(fname, opts, &ret, dbg);
+                        if (not ret.empty()) {
+                                return IOStatus::OK();
                         }
+
+                        return IOStatus::NotFound();
                 }
 
                 IOStatus GetChildren(const std::string& dir,
@@ -726,18 +785,20 @@ namespace ROCKSDB_NAMESPACE {
                 IOStatus DeleteFile(const std::string& fname,
                                     const IOOptions& /*opts*/,
                                     IODebugContext* /*dbg*/) override {
-                        // std::cout << __FUNCTION__ << " " << fname << std::endl;
+                        // std::cout << __FUNCTION__ << " " << __FILE__ << " " << fname << std::endl;
                         try {
                                 fdpfs_.Remove(fname);
                         } catch (std::exception &e) {
-                                return IOStatus::NotFound();
+                                return IOError(__FUNCTION__, fname, ENOENT);
+                                //return IOStatus::NotFound();
                         }
                         return IOStatus::OK();
                 }
 
-                IOStatus CreateDir(const std::string& /*name*/,
+                IOStatus CreateDir([[maybe_unused]] const std::string& name,
                                    const IOOptions& /*opts*/,
                                    IODebugContext* /*dbg*/) override {
+                        // std::cout << __FUNCTION__ << " " << name << std::endl;
                         return IOStatus::OK();
                 }
 
@@ -766,28 +827,74 @@ namespace ROCKSDB_NAMESPACE {
                                      const IOOptions& /*opts*/, uint64_t* size,
                                      IODebugContext* /*dbg*/) override {
                         try {
-                                * size = fdpfs_.FileSize(fname);
+                                *size = fdpfs_.FileSize(fname);
+                                //std::cout << __FUNCTION__ << " " << fname << ' ' << *size << std::endl;
                                 return IOStatus::OK();
                         }
                         catch(typename FdpFs<T>::FileNotFound&) {
-                                return IOStatus::NotFound();
+                                // posix_filesystem return ioerror with getfilesize when file not found
+                                return IOStatus::IOError();
                         }
                 }
 
                 IOStatus GetFileModificationTime(
-                                                 const std::string& /*fname*/, const IOOptions& /*opts*/,
+                                                 const std::string& fname, const IOOptions& /*opts*/,
                                                  uint64_t* /*file_mtime*/,
                                                  IODebugContext* /*dbg*/) override {
+                        if (not fdpfs_.Exists(fname)) {
+                                return IOError(__FUNCTION__, fname, ENOENT);
+                        }
+                        
                         return IOStatus::NotSupported();
                 }
 
                 IOStatus RenameFile(const std::string& src,
                                     const std::string& target,
-                                    const IOOptions& /*opts*/,
-                                    IODebugContext* /*dbg*/) override {
+                                    const IOOptions& opts,
+                                    IODebugContext* dbg) override {
+                        // std::cout << __FUNCTION__ << " ufrop " <<  src << " " << target << std::endl;
+                        
+                        bool is_dir;
+                        auto ret = IsDirectory(src, opts, &is_dir, dbg);
+                        if (not ret.ok()) {
+                                return ret;
+                        }
+
+                        if (is_dir) {
+                                std::vector<std::string> children;
+                                ret = GetChildren(src, opts, &children, dbg);
+                                if (not ret.ok()) {
+                                        std::cout << __FUNCTION__ << " ufrop GetChildren "  << src << " " << ret.ToString() << std::endl;
+                                        return ret;
+                                }
+                                
+                                for (const auto& c: children) {
+                                        auto new_src = src + '/' + c;
+                                        auto new_target = target + '/' + c;
+                                        assert(new_src != new_target);
+                                        // ret = DeleteFile(new_target, opts, dbg);
+                                        // if (not ret.ok()) {
+                                        //         std::cout << "DeleteFile before rename target " << new_target << " " << ret.ToString() << std::endl;
+                                        // }
+                                        ret = RenameFile(new_src, new_target, opts, dbg);
+                                        if (not ret.ok()) {
+                                                std::cout << "RenameFile sub ufrop " << new_src << " to " << new_target << " " << ret.ToString() << std::endl;
+                                                return ret;
+                                        }
+                                }
+                                return IOStatus::OK();
+                        }
+                        
                         try {
+                                // ret = DeleteFile(target, opts, dbg);
+                                // if (not ret.ok()) {
+                                //         std::cout << "DeleteFile before rename target " << target << " " << ret.ToString() << std::endl;
+                                // }
                                 fdpfs_.Rename(src, target);
-                        } catch (...) {
+                                return IOStatus::OK();
+                        } catch (std::exception& e) {
+                                std::cout << __FUNCTION__ << " ufrop " << src << " to " << target << " " << e.what() << std::endl;
+                                return IOStatus::NotFound();
                         }
                         return IOStatus::OK();
                 }
@@ -821,25 +928,27 @@ namespace ROCKSDB_NAMESPACE {
                 IOStatus LockFile(const std::string& fname,
                                   const IOOptions& /*opts*/, FileLock** lock,
                                   IODebugContext* /*dbg*/) override {
-                        if (fdpfs_.Exists(fname)) {
-                                // return IOStatus::IOError("Lock file exists");
-                                fdpfs_.Remove(fname);
+                        // std::cout << __FUNCTION__ << " ufrop " << fname << std::endl;
+                        if (locked_files_.find(fname) != locked_files_.end()) {
+                                return IOStatus::IOError("lock hold: " + fname);
                         }
-                        auto fd = fdpfs_.Open(fname, FdpFs<T>::OperationMode::AppendOnly, FdpFs<T>::CreateMode::CreateIfMissing, PlacementId::DATA_EXTREME);
-                        *lock = new FdpFileLock<T>(fname, std::move(fd));
+                        
+                        if (not fdpfs_.Exists(fname)) {
+                                auto fd = fdpfs_.Open(fname, FdpFs<T>::OperationMode::AppendOnly, FdpFs<T>::CreateMode::CreateIfMissing, PlacementId::DATA_EXTREME);
+                                fdpfs_.Close(fd);
+                        }
 
+                        *lock = new FdpFileLock<T>(fname);
+                        locked_files_.insert(fname);
+                        
                         return IOStatus::OK();
                 }
 
                 IOStatus UnlockFile(FileLock* lock, const IOOptions& /*opts*/,
                                     IODebugContext* /*dbg*/) override {
                         FdpFileLock<T>* l = static_cast<FdpFileLock<T>*>(lock);
-                        fdpfs_.Close(l->fd_);
-                        try {
-                                fdpfs_.Remove(l->filename);
-                        }
-                        catch (typename FdpFs<T>::FileNotFound&) {
-                        }
+                        // std::cout << __FUNCTION__ << " ufrop " << l->filename << std::endl;
+                        locked_files_.erase(l->filename);                        
                         delete l;
                         return IOStatus::OK();
                 }
@@ -871,24 +980,37 @@ namespace ROCKSDB_NAMESPACE {
                         return IOStatus::OK();
                 }
 
-                IOStatus IsDirectory(const std::string& /*path*/,
-                                     const IOOptions& /*opts*/, bool* is_dir,
-                                     IODebugContext* /*dbg*/) override {
-                        *is_dir = false;
-                        return IOStatus::NotSupported();
+                IOStatus IsDirectory(const std::string& path,
+                                     const IOOptions& opts, bool* is_dir,
+                                     IODebugContext* dbg) override {
+
+                        if (path.back() == '/') {
+                                *is_dir = true;
+                                return IOStatus::OK();
+                        }
+
+                        std::vector<std::string> children;
+                        auto ret = GetChildren(path, opts, &children, dbg);
+                        if (not ret.ok()) {
+                                return ret;
+                        }
+                        *is_dir = not children.empty();
+                        // std::cout << __FUNCTION__ << " ufrop "  << path << " " << *is_dir << std::endl;
+                        return IOStatus::OK();
                 }
 
         private:
                 FdpFs<T> fdpfs_;
-
+                const std::string path_;
+                std::set<std::string> locked_files_;
         };
         
         FactoryFunc<FileSystem> fdp_filesystem_reg =
                 ObjectLibrary::Default()->AddFactory<FileSystem>(
-                                                                 ObjectLibrary::PatternEntry("fdpblock").AddSeparator("://", false),
+                                                                 ObjectLibrary::PatternEntry("blockdev").AddSeparator("://", false),
                                                                  [](const std::string& uri, std::unique_ptr<FileSystem>* f,
                                                                     std::string* /* errmsg */) {
-                                                                         std::string pat = "fdpblock://";
+                                                                         std::string pat = "blockdev://";
                                                                          f->reset(new FdpFileSystem<int>(uri.substr(pat.size()).c_str()));
                                                                          return f->get();
                                                                  });
